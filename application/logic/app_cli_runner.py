@@ -10,6 +10,35 @@ import logging
 # Module-level functions (standalone, no class dependency)
 # ---------------------------------------------------------------------------
 
+def _parse_time_str(time_str: str) -> float:
+    """
+    Parse a time string into seconds.
+    Supported formats:
+      - Plain seconds: "120"
+      - mm:ss: "2:00"
+      - hh:mm:ss: "0:02:00"
+    Returns seconds as float, or None if parsing fails.
+    """
+    if not time_str:
+        return None
+    time_str = time_str.strip()
+    try:
+        if ':' in time_str:
+            parts = time_str.split(':')
+            if len(parts) == 2:
+                minutes, seconds = parts
+                return int(minutes) * 60 + float(seconds)
+            elif len(parts) == 3:
+                hours, minutes, seconds = parts
+                return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+            else:
+                return None
+        else:
+            return float(time_str)
+    except (ValueError, TypeError):
+        return None
+
+
 def cli_live_video_progress_callback(current_frame, total_frames, start_time):
     """A simpler progress callback for frame-by-frame video processing."""
     if total_frames <= 0 or current_frame < 0:
@@ -207,6 +236,28 @@ class AppCLIRunner:
 
             # Preprocessed video saving (off by default in batch/CLI to save disk)
             self.app.batch_save_preprocessed_video = getattr(args, 'save_preprocessed', False)
+
+            # Parse time range arguments
+            batch_start_seconds = None
+            batch_end_seconds = None
+            if hasattr(args, 'start') and args.start is not None:
+                batch_start_seconds = _parse_time_str(args.start)
+                if batch_start_seconds is None:
+                    self.app.logger.error(f"Invalid --start time format: {args.start}")
+                    return
+                self.app.logger.info(f"Start time: {args.start} ({batch_start_seconds:.1f}s)")
+            if hasattr(args, 'end') and args.end is not None:
+                batch_end_seconds = _parse_time_str(args.end)
+                if batch_end_seconds is None:
+                    self.app.logger.error(f"Invalid --end time format: {args.end}")
+                    return
+                self.app.logger.info(f"End time: {args.end} ({batch_end_seconds:.1f}s)")
+
+            if batch_start_seconds is not None and batch_end_seconds is not None and batch_start_seconds >= batch_end_seconds:
+                self.app.logger.error(f"Start time ({args.start}) must be before end time ({args.end})")
+                return
+
+            self.app.batch_time_range_seconds = (batch_start_seconds, batch_end_seconds)
 
             self.app.logger.info(f"Settings -> Overwrite: {args.overwrite}, Autotune: {args.autotune}, Copy to video location: {args.copy}, Save preprocessed: {self.app.batch_save_preprocessed_video}")
 

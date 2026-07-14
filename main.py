@@ -292,6 +292,12 @@ def main():
     parser.add_argument('--max-parallel', type=int, default=1, metavar='N', help='With --watch: max number of videos to process concurrently (default 1).')
     parser.add_argument('--pipeline', metavar='PRESET', default=None, help='Apply a plugin pipeline preset after generation (e.g. "Ultimate Autotune", "Light Polish").')
 
+    # Time range control
+    parser.add_argument('--start', metavar='TIME', default=None,
+                        help='Start time for processing. Format: seconds (e.g. 120), mm:ss (e.g. 2:00), or hh:mm:ss (e.g. 0:02:00).')
+    parser.add_argument('--end', metavar='TIME', default=None,
+                        help='End time for processing. Format same as --start.')
+
     args = parser.parse_args()
 
     # Apply verbosity settings

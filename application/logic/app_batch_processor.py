@@ -321,6 +321,36 @@ class AppBatchProcessor:
                     batch_failures.append((video_path, "Failed to open video", datetime.now().isoformat()))
                     continue
 
+                # Apply time range if specified via CLI
+                time_range = getattr(self.app, 'batch_time_range_seconds', None)
+                if time_range and (time_range[0] is not None or time_range[1] is not None):
+                    start_s, end_s = time_range
+                    fps = 30.0
+                    total_frames = 0
+                    if self.app.processor and self.app.processor.video_info:
+                        fps = self.app.processor.video_info.get('fps', 30.0)
+                        total_frames = self.app.processor.video_info.get('total_frames', 0)
+
+                    fs_proc = self.app.funscript_processor
+                    fs_proc.scripting_start_frame = int(start_s * fps) if start_s is not None else 0
+                    fs_proc.scripting_end_frame = int(end_s * fps) if end_s is not None else -1
+                    fs_proc.scripting_range_active = True
+
+                    # Validate and clamp the range
+                    if total_frames > 0:
+                        fs_proc.scripting_start_frame = max(0, min(fs_proc.scripting_start_frame, total_frames - 1))
+                        if fs_proc.scripting_end_frame == -1:
+                            fs_proc.scripting_end_frame = total_frames - 1
+                        else:
+                            fs_proc.scripting_end_frame = max(0, min(fs_proc.scripting_end_frame, total_frames - 1))
+
+                    if fs_proc.scripting_start_frame > fs_proc.scripting_end_frame and fs_proc.scripting_end_frame != -1:
+                        fs_proc.scripting_end_frame = fs_proc.scripting_start_frame
+
+                    start_time_str = f"{start_s:.1f}s (frame {fs_proc.scripting_start_frame})" if start_s is not None else "start"
+                    end_time_str = f"{end_s:.1f}s (frame {fs_proc.scripting_end_frame})" if end_s is not None else "end"
+                    self.app.logger.info(f"Time range active: [{start_time_str} - {end_time_str}]")
+
                 time.sleep(1.0)
                 if self.app.stop_batch_event.is_set(): break
 
@@ -464,10 +494,24 @@ class AppBatchProcessor:
                     self.app.tracker.start_tracking()
                     self.app.processor.set_tracker_processing_enabled(True)
 
-                    # Process the entire video from start to finish
+                    # Process the video, applying time range if specified
+                    live_start_frame = 0
+                    live_end_frame = -1
+                    time_range = getattr(self.app, 'batch_time_range_seconds', None)
+                    if time_range and (time_range[0] is not None or time_range[1] is not None):
+                        start_s, end_s = time_range
+                        fps = 30.0
+                        if self.app.processor and self.app.processor.video_info:
+                            fps = self.app.processor.video_info.get('fps', 30.0)
+                        if start_s is not None:
+                            live_start_frame = int(start_s * fps)
+                        if end_s is not None:
+                            live_end_frame = int(end_s * fps)
+                        self.app.logger.info(f"Live mode time range: start frame {live_start_frame}, end frame {live_end_frame}")
+
                     self.app.processor.start_processing(
-                        start_frame=0,
-                        end_frame=-1,
+                        start_frame=live_start_frame,
+                        end_frame=live_end_frame,
                         cli_progress_callback=cli_live_video_progress_callback
                     )
 
