@@ -44,7 +44,8 @@ try:
     )
     from tracker.tracker_modules.helpers.chapter_detection import (
         build_chapters, classify_frame_position, classify_no_penis,
-        parse_detections, build_contact_info, CONTACT_TO_POSITION, ACTIVE_POSITIONS,
+        parse_detections, build_contact_info, CONTACT_TO_POSITION,
+        ACTIVE_POSITIONS, CONTACT_PRIORITY,
     )
     from tracker.tracker_modules.helpers.yolo_detection_helper import (
         load_model as _yolo_load_model,
@@ -67,6 +68,19 @@ DEFAULT_CONFIDENCE = 0.25
 ROI_PADDING_FACTOR = 0.3
 MIN_ROI_SIZE = 16
 ROI_SHIFT_THRESHOLD = 12  # pixels - reset prev_gray if ROI shifts more than this
+STALE_ROI_FRAME_THRESH = 15  # frames without YOLO ROI update before auto-expanding
+
+# Gap re-analysis: when penis is undetected, ROI may be stale/small,
+# causing raw_flow to miss real motion. Re-scan those segments with expanded ROI.
+# Phase 1: raw_flow relative threshold (chapter-adaptive)
+# Phase 2: post-merge funscript action gap detection (catches what Phase 1 misses)
+GAP_MIN_DURATION_S = 1.0           # Minimum segment duration in seconds
+GAP_RELATIVE_THRESH_RATIO = 0.15   # Median |dy| < 15% of chapter median |dy| = gap
+GAP_ABSOLUTE_FLOOR = 0.2           # Absolute floor: |dy| below this is always suspicious
+GAP_SIGNIFICANT_RATIO = 1.5        # New median |dy| must be >= N× old to replace
+GAP_EXPANDED_ROI_MARGIN = 0.075    # Use center (1 - 2*margin) = 85% of frame
+GAP_FUNSCRIPT_MAX_POS_DELTA = 18   # Funscript gap: position change <= 18 over the run
+GAP_FUNSCRIPT_MIN_DURATION_MS = 1000  # Funscript gap: minimum run duration
 
 # Post-processing (same as V1)
 FLOW_MEDIAN_WINDOW = 5
@@ -209,6 +223,28 @@ class VRHybridChapterTrackerV2(BaseOfflineTracker):
                 ch_dur = round((ch['end_frame'] - ch['start_frame']) / fps, 1)
                 self.logger.info(f"  [{ch['start_frame']}-{ch['end_frame']}] {ch['position']} ({ch_dur}s)")
 
+            # === Gap Re-Analysis: detect and repair low-motion segments ===
+            gaps = self._find_low_motion_gaps(raw_flow, chapters, fps)
+            if gaps:
+                self.logger.info(
+                    f"=== Gap Re-Analysis: {len(gaps)} low-motion segments detected ==="
+                )
+                if progress_callback:
+                    progress_callback({
+                        'stage': 'pass1',
+                        'task': 'Re-analyzing low-motion segments',
+                        'percentage': 76,
+                    })
+                updated = self._reanalyze_gaps(
+                    video_path, gaps, raw_flow, fps,
+                    result['total_frames'], progress_callback,
+                )
+                self.logger.info(
+                    f"Gap re-analysis: {updated}/{len(gaps)} segments updated"
+                )
+            else:
+                self.logger.info("No low-motion gaps detected, skipping re-analysis")
+
             # === Post-process per chapter ===
             self.logger.info("=== Post-Processing Per Chapter ===")
             if progress_callback:
@@ -254,6 +290,62 @@ class VRHybridChapterTrackerV2(BaseOfflineTracker):
                 progress_callback({'stage': 'pass3', 'task': 'Merging results', 'percentage': 95})
 
             funscript = self._merge_chapter_results(chapters, chapter_results, fps)
+
+            # === Phase 2: Funscript-based gap detection ===
+            # Catches gaps that Phase 1 missed (raw_flow has moderate dy but
+            # SavGol detrend + norm compresses it to flat in the final output).
+            fs_gaps = self._find_funscript_action_gaps(funscript, fps)
+            if fs_gaps:
+                self.logger.info(
+                    f"=== Phase 2: {len(fs_gaps)} funscript action gaps detected ==="
+                )
+                if progress_callback:
+                    progress_callback({
+                        'stage': 'pass2',
+                        'task': 'Re-analyzing funscript gaps',
+                        'percentage': 96,
+                    })
+                updated2 = self._reanalyze_funscript_gaps(
+                    video_path, fs_gaps, raw_flow, fps, progress_callback,
+                )
+                if updated2 > 0:
+                    # Re-run post-processing for affected chapters.
+                    # Include ALL chapters (not just dense) since a chapter
+                    # may have been non-dense due to penis not being detected.
+                    self.logger.info("Phase 2: re-processing affected chapters...")
+                    affected = set()
+                    for gs, ge in fs_gaps:
+                        for i, ch in enumerate(chapters):
+                            if (gs <= ch['end_frame']
+                                    and ge >= ch['start_frame']):
+                                affected.add(i)
+                    for ch_idx in sorted(affected):
+                        ch = chapters[ch_idx]
+                        # Force dense=True for re-processing so the chapter
+                        # actually gets motion data instead of hold-at-50.
+                        ch['dense'] = True
+                        chapter_flow = [
+                            (idx, raw_flow[idx][0], raw_flow[idx][1])
+                            for idx in sorted(raw_flow.keys())
+                            if ch['start_frame'] <= idx <= ch['end_frame']
+                        ]
+                        reindexed = [(j, t, dy) for j, (_, t, dy)
+                                     in enumerate(chapter_flow)]
+                        if len(reindexed) >= SAVGOL_WINDOW:
+                            invert = self._detect_inversion(
+                                chapter_flow, raw_flow, ch)
+                            primary_actions, secondary_actions = (
+                                self._postprocess_chapter_signal(
+                                    reindexed, ch['position'], fps, invert))
+                            if primary_actions:
+                                chapter_results[ch_idx] = {
+                                    'success': True,
+                                    'primary_actions': primary_actions,
+                                    'secondary_actions': secondary_actions,
+                                }
+                    # Re-merge
+                    funscript = self._merge_chapter_results(
+                        chapters, chapter_results, fps)
 
             # Save overlay data
             overlay_path = None
@@ -363,6 +455,7 @@ class VRHybridChapterTrackerV2(BaseOfflineTracker):
         # State
         prev_gray = None
         current_roi = None
+        last_roi_frame = -1  # last frame where YOLO updated ROI
         frame_positions = {}
         penis_frames = set()
         frame_contact_info = {}
@@ -389,7 +482,7 @@ class VRHybridChapterTrackerV2(BaseOfflineTracker):
         from tracker.tracker_modules.helpers.async_flow_worker import AsyncDisFlowWorker
 
         def _apply_yolo_result(f_idx, fh, fw, det_objs, is_chap):
-            nonlocal current_roi, prev_gray
+            nonlocal current_roi, prev_gray, last_roi_frame
             penis_box, other_boxes = parse_detections(det_objs)
             if penis_box:
                 contact_bboxes = [ob['box'] for ob in other_boxes]
@@ -397,6 +490,21 @@ class VRHybridChapterTrackerV2(BaseOfflineTracker):
                 if self._roi_shifted(current_roi, new_roi):
                     prev_gray = None
                 current_roi = new_roi
+                last_roi_frame = f_idx
+            elif other_boxes:
+                # Penis undetected but contacts visible → use highest-priority
+                # contact (pussy > butt > anus > ...) as ROI anchor.
+                # Prevents ROI from becoming stale when penis disappears.
+                best_contact = max(other_boxes, key=lambda b: (
+                    CONTACT_PRIORITY.get(b.get('class', 'hand'), 0),
+                    (b['box'][2] - b['box'][0]) * (b['box'][3] - b['box'][1])
+                ))
+                new_roi = self._compute_roi_from_contact_box(
+                    best_contact['box'], fh, fw)
+                if self._roi_shifted(current_roi, new_roi):
+                    prev_gray = None
+                current_roi = new_roi
+                last_roi_frame = f_idx
             frame_dets = [_yolo_det_to_dict(d) for d in det_objs]
             position = None
             if is_chap:
@@ -508,7 +616,15 @@ class VRHybridChapterTrackerV2(BaseOfflineTracker):
 
                 # -- DIS flow (every frame) --
                 roi = current_roi
-                if roi is None:
+                # If ROI hasn't been updated by YOLO for a while, the action
+                # may have moved outside the stale ROI. Expand to center 85%
+                # of frame so DIS flow still captures the motion.
+                stale_frames = frame_idx - last_roi_frame if last_roi_frame >= 0 else frame_idx
+                if stale_frames > STALE_ROI_FRAME_THRESH:
+                    margin = int(w * GAP_EXPANDED_ROI_MARGIN)
+                    margin_y = int(h * GAP_EXPANDED_ROI_MARGIN)
+                    roi = (margin, margin_y, w - margin, h - margin_y)
+                elif roi is None:
                     # Fallback: center 60% of frame
                     mx, my = int(w * 0.2), int(h * 0.2)
                     roi = (mx, my, w - mx, h - my)
@@ -663,6 +779,21 @@ class VRHybridChapterTrackerV2(BaseOfflineTracker):
         return (max(0, int(px1 - pad_x)), max(0, int(py1 - pad_y)),
                 min(w, int(px2 + pad_x)), min(h, int(py2 + pad_y)))
 
+    def _compute_roi_from_contact_box(self, contact_box, h, w):
+        """Compute ROI centered on a contact box (butt/pussy/etc.) with padding.
+
+        Used when penis is undetected but contact部位 are visible, preventing
+        the ROI from becoming stale and too small.
+        """
+        cx1, cy1, cx2, cy2 = contact_box
+        roi_w = cx2 - cx1
+        roi_h = cy2 - cy1
+        # Use larger padding since we're working with a single contact box
+        pad_x = roi_w * max(ROI_PADDING_FACTOR, 0.5)
+        pad_y = roi_h * max(ROI_PADDING_FACTOR, 0.5)
+        return (max(0, int(cx1 - pad_x)), max(0, int(cy1 - pad_y)),
+                min(w, int(cx2 + pad_x)), min(h, int(cy2 + pad_y)))
+
     def _magnitude_weighted_flow(self, flow):
         # Cache Gaussian spatial weights by ROI shape (offline Stage 3 calls
         # this for every frame; the flow ROI rarely changes size so the
@@ -692,6 +823,410 @@ class VRHybridChapterTrackerV2(BaseOfflineTracker):
             dy = float(np.median(fy))
             dx = float(np.median(fx))
         return dy, dx
+
+    # --- Gap Re-Analysis ------------------------------------------------------
+
+    def _find_low_motion_gaps(self, raw_flow, chapters, fps):
+        """Scan all chapters for segments where |dy| is abnormally low.
+
+        Uses a chapter-adaptive threshold based on p75 (75th percentile) of
+        |dy|: a segment is a gap if its median |dy| is below 15% of the
+        chapter's p75 |dy| (or below the absolute floor of 0.2).
+
+        Using p75 instead of median ensures that even if a large portion of
+        the chapter has low motion (which drags down the median), the
+        reference still reflects the "normal" motion level.
+
+        Returns:
+            list of (chapter_idx, start_frame, end_frame)
+        """
+        gaps = []
+        min_frames = max(int(GAP_MIN_DURATION_S * fps), 3)
+
+        for ch_idx, ch in enumerate(chapters):
+            ch_start = ch['start_frame']
+            ch_end = ch['end_frame']
+
+            # Collect flow data for this chapter, sorted by frame index
+            ch_flow = sorted(
+                [(idx, raw_flow[idx][1]) for idx in raw_flow
+                 if ch_start <= idx <= ch_end],
+                key=lambda x: x[0],
+            )
+
+            if len(ch_flow) < min_frames:
+                continue
+
+            frames = [f[0] for f in ch_flow]
+            dy_abs = [abs(f[1]) for f in ch_flow]
+
+            # Chapter-level reference: p75 of |dy| (robust to large gaps
+            # that would drag down the median)
+            ch_ref_dy = float(np.percentile(dy_abs, 75))
+            if ch_ref_dy < 0.01:
+                continue  # Chapter has essentially no motion at all
+
+            # Dynamic threshold: 15% of chapter p75, but at least the
+            # absolute floor. This ensures we catch segments that are
+            # abnormally quiet relative to the chapter's normal motion.
+            dynamic_thresh = max(ch_ref_dy * GAP_RELATIVE_THRESH_RATIO,
+                                 GAP_ABSOLUTE_FLOOR)
+
+            # Sliding-window: find contiguous runs where |dy| stays low
+            i = 0
+            while i < len(ch_flow):
+                if dy_abs[i] > dynamic_thresh:
+                    i += 1
+                    continue
+
+                seg_start = i
+                while i < len(ch_flow) and dy_abs[i] <= dynamic_thresh:
+                    i += 1
+                seg_end = i
+
+                seg_len = seg_end - seg_start
+                if seg_len >= min_frames:
+                    seg_dy = dy_abs[seg_start:seg_end]
+                    if np.median(seg_dy) < dynamic_thresh:
+                        gaps.append(
+                            (ch_idx, frames[seg_start], frames[seg_end - 1])
+                        )
+
+        return gaps
+
+    def _reanalyze_gaps(self, video_path, gaps, raw_flow, fps,
+                        total_frames, progress_callback=None):
+        """Re-run DIS flow on gap segments with an expanded ROI.
+
+        For each gap, decode the segment frames, run DIS optical flow with
+        a larger ROI (center 85% of frame), and if the new motion is
+        significantly higher than the old (≥ GAP_SIGNIFICANT_RATIO ×),
+        replace the raw_flow entries for those frames.
+
+        Returns:
+            int: number of gaps where raw_flow was updated
+        """
+        if not gaps:
+            return 0
+
+        from video.video_processor import VideoProcessor
+
+        vp = VideoProcessor(
+            app_instance=self.app,
+            tracker=None,
+            yolo_input_size=self.yolo_input_size,
+            video_type=self.video_type,
+            vr_input_format=self.vr_input_format,
+            vr_fov=self.vr_fov,
+            vr_pitch=self.vr_pitch,
+        )
+
+        if not vp.open_video(video_path):
+            self.logger.error("Gap re-analysis: failed to open video")
+            return 0
+
+        vp.vr_unwarp_method_override = 'v360'
+        vp._update_video_parameters()
+
+        updated_count = 0
+        gap_index = 0
+        t_start = time.time()
+
+        for ch_idx, gap_start, gap_end in gaps:
+            gap_index += 1
+            if self.stop_event and self.stop_event.is_set():
+                break
+
+            num_frames = gap_end - gap_start + 1
+            self.logger.info(
+                f"  Gap {gap_index}/{len(gaps)}: chapter {ch_idx}, "
+                f"frames [{gap_start}-{gap_end}] ({num_frames} frames)"
+            )
+
+            # Collect old dy values for comparison
+            old_dy = []
+            for idx in sorted(raw_flow.keys()):
+                if gap_start <= idx <= gap_end:
+                    old_dy.append(abs(raw_flow[idx][1]))
+
+            if not old_dy:
+                continue
+
+            old_median = float(np.median(old_dy))
+
+            # Re-run DIS flow with expanded ROI
+            new_flow = {}
+            prev_gray = None
+            dis = cv2.DISOpticalFlow.create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
+
+            try:
+                for frame_idx, frame, _timing in vp.stream_frames_for_segment(
+                        gap_start, num_frames, stop_event=self.stop_event):
+                    if self.stop_event and self.stop_event.is_set():
+                        break
+
+                    h, w = frame.shape[:2]
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+                    # Expanded ROI: center 85% of frame
+                    margin = int(w * GAP_EXPANDED_ROI_MARGIN)
+                    margin_y = int(h * GAP_EXPANDED_ROI_MARGIN)
+                    expanded_roi = (margin, margin_y, w - margin, h - margin_y)
+
+                    if prev_gray is not None:
+                        rx1, ry1, rx2, ry2 = expanded_roi
+                        if (rx2 - rx1 > MIN_ROI_SIZE
+                                and ry2 - ry1 > MIN_ROI_SIZE):
+                            prev_patch = prev_gray[ry1:ry2, rx1:rx2]
+                            curr_patch = gray[ry1:ry2, rx1:rx2]
+                            if (prev_patch.shape == curr_patch.shape
+                                    and prev_patch.shape[0] > 5
+                                    and prev_patch.shape[1] > 5):
+                                flow = dis.calc(
+                                    np.ascontiguousarray(prev_patch),
+                                    np.ascontiguousarray(curr_patch),
+                                    None,
+                                )
+                                if flow is not None:
+                                    dy, dx = self._magnitude_weighted_flow(flow)
+                                    time_ms = int(frame_idx * 1000.0 / fps)
+                                    new_flow[frame_idx] = (time_ms, dy, dx)
+
+                    prev_gray = gray
+
+            except Exception as e:
+                self.logger.warning(
+                    f"    Gap {gap_index} re-analysis error: {e}"
+                )
+                continue
+
+            if not new_flow:
+                self.logger.info(f"    Gap {gap_index}: no flow data produced")
+                continue
+
+            # Compare new vs old motion
+            new_dy = [abs(v[1]) for v in new_flow.values()]
+            new_median = float(np.median(new_dy)) if new_dy else 0.0
+
+            self.logger.info(
+                f"    Gap {gap_index}: old median |dy|={old_median:.3f}, "
+                f"new median |dy|={new_median:.3f}"
+            )
+
+            if new_median >= old_median * GAP_SIGNIFICANT_RATIO:
+                # Replace old raw_flow entries with new data
+                replaced = 0
+                for f_idx, flow_data in new_flow.items():
+                    raw_flow[f_idx] = flow_data
+                    replaced += 1
+                self.logger.info(
+                    f"    Gap {gap_index}: significant motion found! "
+                    f"Replaced {replaced} raw_flow entries"
+                )
+                updated_count += 1
+            else:
+                self.logger.info(
+                    f"    Gap {gap_index}: no significant improvement, kept original"
+                )
+
+            if progress_callback:
+                progress_callback({
+                    'stage': 'pass1',
+                    'phase': 'Gap re-analysis',
+                    'task': f'Gap {gap_index}/{len(gaps)}',
+                    'percentage': int(75 + 5 * gap_index / max(1, len(gaps))),
+                    'current': gap_index,
+                    'total': len(gaps),
+                })
+
+        elapsed = time.time() - t_start
+        self.logger.info(
+            f"Gap re-analysis complete: {updated_count}/{len(gaps)} gaps "
+            f"updated in {elapsed:.1f}s"
+        )
+
+        return updated_count
+
+    def _find_funscript_action_gaps(self, funscript, fps):
+        """Phase 2 gap detection: find flat runs in the merged funscript.
+
+        Uses run-length encoding: groups consecutive actions whose positions
+        stay within a narrow band, then checks if the total run duration
+        exceeds the threshold. This catches cases where many small actions
+        with similar positions create a long flat segment that pairwise
+        checking would miss.
+
+        Checks ALL chapters, not just dense ones — a chapter may have been
+        classified as non-dense BECAUSE penis wasn't detected, which is the
+        same root cause that creates gaps.
+
+        Returns:
+            list of (start_frame, end_frame)
+        """
+        actions = funscript.get_axis_actions('primary')
+        if len(actions) < 2:
+            return []
+
+        gaps = []
+        min_gap_frames = int(GAP_MIN_DURATION_S * fps)
+
+        # Run-length encoding: group consecutive actions with similar position
+        i = 0
+        while i < len(actions):
+            run_start = i
+            run_positions = [actions[i]['pos']]
+            i += 1
+
+            # Extend the run while positions stay within the band
+            while i < len(actions):
+                median_pos = np.median(run_positions)
+                if abs(actions[i]['pos'] - median_pos) <= GAP_FUNSCRIPT_MAX_POS_DELTA:
+                    run_positions.append(actions[i]['pos'])
+                    i += 1
+                else:
+                    break
+
+            run_end = i - 1
+            if run_end > run_start:
+                start_ms = actions[run_start]['at']
+                end_ms = actions[run_end]['at']
+                run_duration_ms = end_ms - start_ms
+
+                if run_duration_ms >= GAP_FUNSCRIPT_MIN_DURATION_MS:
+                    from common.frame_utils import ms_to_frame
+                    start_frame = ms_to_frame(start_ms, fps)
+                    end_frame = ms_to_frame(end_ms, fps)
+
+                    if (end_frame - start_frame) >= min_gap_frames:
+                        gaps.append((start_frame, end_frame))
+
+        return gaps
+
+    def _reanalyze_funscript_gaps(self, video_path, gaps, raw_flow, fps,
+                                   progress_callback=None):
+        """Re-analyze gaps detected from funscript phase.
+
+        These are gaps that weren't detected in the first raw_flow pass,
+        but are clearly visible in the final funscript (long flat line).
+        """
+        if not gaps:
+            return 0
+
+        from video.video_processor import VideoProcessor
+
+        vp = VideoProcessor(
+            app_instance=self.app,
+            tracker=None,
+            yolo_input_size=self.yolo_input_size,
+            video_type=self.video_type,
+            vr_input_format=self.vr_input_format,
+            vr_fov=self.vr_fov,
+            vr_pitch=self.vr_pitch,
+        )
+
+        if not vp.open_video(video_path):
+            self.logger.error("Funscript gap re-analysis: failed to open video")
+            return 0
+
+        vp.vr_unwarp_method_override = 'v360'
+        vp._update_video_parameters()
+
+        updated_count = 0
+        gap_index = 0
+
+        self.logger.info(
+            f"=== Funscript Phase 2 Re-Analysis: {len(gaps)} candidate gaps ==="
+        )
+
+        for gap_start, gap_end in gaps:
+            gap_index += 1
+            if self.stop_event and self.stop_event.is_set():
+                break
+
+            num_frames = gap_end - gap_start + 1
+            self.logger.info(
+                f"  Gap {gap_index}/{len(gaps)}: frames [{gap_start}-{gap_end}] "
+                f"({num_frames} frames)"
+            )
+
+            # Re-run DIS flow with expanded ROI
+            new_flow = {}
+            prev_gray = None
+            dis = cv2.DISOpticalFlow.create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
+
+            try:
+                for frame_idx, frame, _timing in vp.stream_frames_for_segment(
+                        gap_start, num_frames, stop_event=self.stop_event):
+                    if self.stop_event and self.stop_event.is_set():
+                        break
+
+                    h, w = frame.shape[:2]
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+                    # Expanded ROI: center 85% of frame
+                    margin = int(w * GAP_EXPANDED_ROI_MARGIN)
+                    margin_y = int(h * GAP_EXPANDED_ROI_MARGIN)
+                    expanded_roi = (margin, margin_y, w - margin, h - margin_y)
+
+                    if prev_gray is not None:
+                        rx1, ry1, rx2, ry2 = expanded_roi
+                        if (rx2 - rx1 > MIN_ROI_SIZE
+                                and ry2 - ry1 > MIN_ROI_SIZE):
+                            prev_patch = prev_gray[ry1:ry2, rx1:rx2]
+                            curr_patch = gray[ry1:ry2, rx1:rx2]
+                            if (prev_patch.shape == curr_patch.shape
+                                    and prev_patch.shape[0] > 5
+                                    and prev_patch.shape[1] > 5):
+                                flow = dis.calc(
+                                    np.ascontiguousarray(prev_patch),
+                                    np.ascontiguousarray(curr_patch),
+                                    None,
+                                )
+                                if flow is not None:
+                                    dy, dx = self._magnitude_weighted_flow(flow)
+                                    time_ms = int(frame_idx * 1000.0 / fps)
+                                    new_flow[frame_idx] = (time_ms, dy, dx)
+
+                    prev_gray = gray
+
+            except Exception as e:
+                self.logger.warning(
+                    f"    Funscript gap {gap_index} re-analysis error: {e}"
+                )
+                continue
+
+            if not new_flow:
+                self.logger.info(f"    Gap {gap_index}: no flow data produced")
+                continue
+
+            # Replace all frames in the gap with the new data.
+            # We're here because the funscript shows no change over the gap,
+            # so the original data is definitely bad. Replace unconditionally.
+            replaced = 0
+            for f_idx, flow_data in new_flow.items():
+                raw_flow[f_idx] = flow_data
+                replaced += 1
+
+            if replaced > 0:
+                self.logger.info(
+                    f"    Gap {gap_index}: replaced {replaced} raw_flow entries"
+                )
+                updated_count += 1
+
+            if progress_callback:
+                progress_callback({
+                    'stage': 'pass1',
+                    'phase': 'Funscript gap re-analysis',
+                    'task': f'Gap {gap_index}/{len(gaps)}',
+                    'percentage': int(80 + 5 * gap_index / max(1, len(gaps))),
+                })
+
+        self.logger.info(
+            f"Funscript gap re-analysis complete: {updated_count}/{len(gaps)} gaps "
+            f"updated"
+        )
+
+        return updated_count
 
     # --- Post-processing (same as V1) ----------------------------------------
 
